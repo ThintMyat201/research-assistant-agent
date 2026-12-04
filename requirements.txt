@@ -1,0 +1,6 @@
+langgraph==1.2.25
+langchain-core==1.9.0
+langchain-openai==1.8.6
+langchain-google-genai==4.5.0
+duckduckgo-search==8.1.1
+python-dotenv==1.2.4
