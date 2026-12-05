@@ -192,6 +192,7 @@ def _bm25_rank(
 
     num_docs = len(documents)
     avg_dl = sum(doc_lengths) / num_docs
+    # Standard BM25 saturation (k1) and length-normalization (b) parameters.
     k1 = 1.5
     b = 0.75
     query_lower = query.lower()
@@ -208,9 +209,11 @@ def _bm25_rank(
             df = doc_freq.get(q_tok, 0)
             idf = math.log(1.0 + (num_docs - df + 0.5) / (df + 0.5))
             denom = tf + k1 * (1.0 - b + b * (dl / avg_dl))
+            # Down-weight 5-char prefix stems so exact token matches rank higher.
             weight = 0.5 if q_tok.startswith("stem:") else 1.0
             score += weight * idf * ((tf * (k1 + 1.0)) / denom)
 
+        # Boost documents whose title or section heading contains an exact query bigram.
         heading_text = " ".join(doc.get(field, "") for field in text_fields[:2]).lower()
         raw_words = [w for w in re.findall(r"[a-z0-9]+", query_lower) if w not in _STOPWORDS]
         for i in range(len(raw_words) - 1):
@@ -240,6 +243,7 @@ def _load_markdown_chunks(docs_dir: Path) -> list[dict[str, str]]:
         if not raw_text:
             continue
 
+        # Read explicit `**Document ID:**` metadata if present; otherwise derive from filename.
         doc_id_match = re.search(r"\*\*Document ID:\*\*\s*([A-Za-z0-9_-]+)", raw_text)
         doc_id = (
             doc_id_match.group(1).strip()
@@ -255,6 +259,7 @@ def _load_markdown_chunks(docs_dir: Path) -> list[dict[str, str]]:
         except ValueError:
             rel_path = md_path.name
 
+        # Split on level-2 headings so each indexed chunk is a complete topic section.
         sections = re.split(r"(?=^##\s+)", raw_text, flags=re.MULTILINE)
         for section in sections:
             cleaned = section.strip()
@@ -286,6 +291,7 @@ def _load_markdown_chunks(docs_dir: Path) -> list[dict[str, str]]:
 @tool
 def web_search(query: str, max_results: int = 4) -> str:
     """Search the web via DuckDuckGo and return snippets with source URLs."""
+    # Optional fault injection used by tests, `--demo`, and `/fail-web` in the CLI.
     if _SIMULATED_TOOL_FAILURES.get("web_search") or os.getenv(
         "SIMULATE_WEB_SEARCH_ERROR", ""
     ).lower() in {"1", "true", "yes"}:
@@ -327,6 +333,7 @@ def web_search(query: str, max_results: int = 4) -> str:
             if strict_live:
                 raise ConnectionError(f"Live DuckDuckGo search failed: {exc}") from exc
 
+    # Fall back to the local reference index when outbound search is unavailable.
     ranked_fallback = _bm25_rank(
         query=query,
         documents=_OFFLINE_WEB_CORPUS,
@@ -397,6 +404,7 @@ class DeterministicResearchChatModel(BaseChatModel):
 
     @property
     def _llm_type(self) -> str:
+        """Identifier reported by LangChain tracing and serialization."""
         return "deterministic-research-fallback"
 
     def bind_tools(
@@ -406,6 +414,7 @@ class DeterministicResearchChatModel(BaseChatModel):
         tool_choice: Optional[Any] = None,
         **kwargs: Any,
     ) -> Runnable[Any, AIMessage]:
+        """Return a copy recording bound tool names so `_generate` enters planner mode."""
         names = [getattr(t, "name", str(t)) for t in tools]
         return self.model_copy(update={"bound_tool_names": names})
 
@@ -416,6 +425,7 @@ class DeterministicResearchChatModel(BaseChatModel):
         run_manager: Optional[Any] = None,
         **kwargs: Any,
     ) -> ChatResult:
+        """Dispatch to rule-based planning when tools are bound, or synthesis otherwise."""
         if self.bound_tool_names:
             ai_msg = self._plan_next_step(messages)
         else:
@@ -661,8 +671,13 @@ def _is_configured_key(raw_value: Optional[str]) -> bool:
     cleaned = raw_value.strip()
     if not cleaned:
         return False
-    placeholders = ("your_", "sk-...", "placeholder", "insert_", "changeme", "xxx")
-    return not any(cleaned.lower().startswith(p) or p in cleaned.lower() for p in placeholders)
+    # Reject `.env.example` template values without false-positives on substrings in real keys.
+    lowered = cleaned.lower()
+    placeholder_prefixes = ("your_", "sk-...", "insert_", "changeme", "placeholder", "xxx")
+    placeholder_exact = {"none", "null", "replace_me", "api_key", "test"}
+    if lowered in placeholder_exact or lowered.startswith(placeholder_prefixes):
+        return False
+    return "api_key_here" not in lowered
 
 
 def get_chat_model(provider: Optional[str] = None) -> tuple[BaseChatModel, str]:
@@ -867,6 +882,7 @@ def build_research_graph(
         )
         last_error = None if is_new_turn else state.get("last_error")
 
+        # Short-circuit once the loop cap is hit so no unanswered tool_calls are appended.
         if current_loop >= configured_cap:
             return {
                 "research_topic": topic,
@@ -909,6 +925,7 @@ def build_research_graph(
         current_loop = state.get("loop_count", 0)
         existing_sources = state.get("gathered_sources", [])
 
+        # Catch unexpected outer ToolNode errors and return matching error ToolMessages.
         try:
             raw_result = tool_executor.invoke({"messages": state.get("messages", [])})
             tool_messages: list[ToolMessage] = list(raw_result.get("messages", []))
@@ -985,6 +1002,7 @@ def build_research_graph(
         loop_count = state.get("loop_count", 0)
         cap = state.get("max_loops") or max_loops
 
+        # Hard cycle guard: force synthesis once the turn's research budget is spent.
         if loop_count >= cap:
             return "responder"
 
@@ -992,12 +1010,14 @@ def build_research_graph(
         if not messages:
             return "responder"
 
+        # Continue to `researcher` only when the planner appended pending tool calls.
         last_message = messages[-1]
         if isinstance(last_message, AIMessage) and getattr(last_message, "tool_calls", None):
             return "researcher"
 
         return "responder"
 
+    # Wire the 3-node cyclic workflow: START -> planner <-> researcher, planner -> responder -> END.
     workflow = StateGraph(ResearchState)
     workflow.add_node("planner", planner_node)
     workflow.add_node("researcher", researcher_node)
@@ -1019,7 +1039,22 @@ def build_research_graph(
 
 
 memory_checkpointer = MemorySaver()
-research_agent = build_research_graph(checkpointer=memory_checkpointer)
+_default_research_agent: Optional[Any] = None
+
+
+def get_default_agent() -> Any:
+    """Lazily build and cache the shared graph backed by `memory_checkpointer`."""
+    global _default_research_agent
+    if _default_research_agent is None:
+        _default_research_agent = build_research_graph(checkpointer=memory_checkpointer)
+    return _default_research_agent
+
+
+def __getattr__(name: str) -> Any:
+    """Support `from agent import research_agent` without initializing an LLM on import."""
+    if name == "research_agent":
+        return get_default_agent()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def run_research_turn(
@@ -1031,7 +1066,7 @@ def run_research_turn(
     verbose: bool = False,
 ) -> dict[str, Any]:
     """Run a single user turn on `thread_id` and return the updated graph state."""
-    active_graph = graph if graph is not None else research_agent
+    active_graph = graph if graph is not None else get_default_agent()
     config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
     turn_input: dict[str, Any] = {
         "messages": [HumanMessage(content=query)],

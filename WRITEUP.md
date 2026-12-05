@@ -53,3 +53,24 @@ External search calls fail in practice due to timeouts, rate limits, or DNS issu
 | **Thread history** | Keep full `add_messages` list per `thread_id` in `MemorySaver`. | Preserves exact multi-turn context for follow-ups, but prompt tokens grow with every turn. On long sessions (15+ turns), add `trim_messages` or a rolling summary node once context passes ~16k tokens. |
 | **Execution topology** | Single `planner <-> researcher` loop (executing tool batches per step). | Easy to trace and keeps token spend predictable under `max_loops = 4`. Broad research reports with independent sub-questions could fan out parallel worker subgraphs via LangGraph's `Send` API. |
 | **Citation checks** | System prompt instructions plus a post-generation `### Sources` check in `responder`. | Adds zero extra model calls and guarantees source links appear at the end, but does not verify claim-by-claim entailment. High-stakes deployments could add a lightweight verification pass to check each inline citation against its passage. |
+
+## 4. What I Would Improve With More Time
+
+If I were taking this beyond a pre-task prototype into a multi-user service, I would prioritize five improvements:
+
+1. **Hybrid retrieval over local docs:** Keep BM25 for exact matches (`DOC-002`, error codes, flags), add dense vector embeddings in a local index (such as SQLite-vec, Qdrant, or FAISS), and merge the two rankings with Reciprocal Rank Fusion (RRF). That keeps exact identifier recall high while handling paraphrased queries.
+2. **Durable checkpoint storage and token compaction:** Swap `MemorySaver` for `SqliteSaver` or `PostgresSaver` so sessions survive restarts and work across multiple API workers. For threads past ~10-15 turns, add a compaction node before `planner` that summarizes older turns while keeping recent tool outputs verbatim.
+3. **Parallel sub-query execution:** Right now one `planner <-> researcher` loop handles each turn sequentially. For broad comparison questions, `planner` could break the topic into independent sub-questions and dispatch parallel research branches with LangGraph's `Send` API before merging results in `responder`.
+4. **Claim-level citation checks and evals:** The current check only confirms that a `### Sources` block exists at the end of the reply. With more time, I would add a small golden evaluation set (multi-hop queries, follow-ups, and fault-injection cases) and score whether each inline citation actually supports the sentence it is attached to.
+5. **Streaming and structured logging:** Stream `responder` tokens directly to the CLI/UI to cut perceived latency, and log per-node latency, loop counts, token usage, and tool errors as structured JSON (or LangSmith/OpenTelemetry spans) keyed by `thread_id`.
+
+## 5. One Challenge I Faced and How I Solved It
+
+The trickiest bug showed up while testing Turn 3's error-recovery path (`web_search` raising a simulated `TimeoutError`, forcing `planner` to fall back to `document_retrieval`).
+
+**What went wrong:** After `web_search` failed, `planner` correctly called `document_retrieval` and retrieved `DOC-003` (`docs/enterprise_ai_governance.md`). That document explains our timeout policy and literally quotes the string `` `[TOOL_ERROR]` `` in its Markdown text. Because my initial error detector checked `if "[TOOL_ERROR]" in text:`, it misclassified the valid `document_retrieval` output as a second tool failure, logged an error in the trace, and skipped harvesting `DOC-003` during synthesis.
+
+**How I fixed it:** I replaced the substring checks across the graph (`researcher_node`, fallback planner/synthesizer, trace logging, and `main.py`) with a shared `_is_error_tool_message(msg)` helper that checks `msg.status == "error"` (which LangGraph's `ToolNode` sets automatically on caught exceptions) or `text.lstrip().startswith("[TOOL_ERROR]")`. That way, real tool failures are always caught while documents that merely mention the token are treated as normal evidence.
+
+A closely related issue came up when isolating `responder` without bound tools: Gemini's chat API rejects raw `ToolMessage` (`function_response`) history when no tool definitions are attached to the model call. Adding `_build_synthesis_messages()` to flatten prior tool outputs into plain text blocks before calling `responder` kept `state["messages"]` intact for the tool-bound `planner` while keeping `responder` compatible across both OpenAI and Gemini without exposing tools during final writing.
+
