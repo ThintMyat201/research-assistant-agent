@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+import textwrap
 import uuid
 from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
 
 from agent import (
@@ -33,10 +34,15 @@ def _extract_last_ai_answer(messages: list[BaseMessage]) -> str:
     return "(No response generated.)"
 
 
+def _get_thread_state(graph: Any, thread_id: str) -> dict[str, Any]:
+    """Read the latest checkpoint values stored for `thread_id`."""
+    snapshot = graph.get_state({"configurable": {"thread_id": thread_id}})
+    return dict(snapshot.values) if snapshot and snapshot.values else {}
+
+
 def _print_checkpoint_summary(graph: Any, thread_id: str) -> dict[str, Any]:
     """Print `MemorySaver` state counters for `thread_id`."""
-    snapshot = graph.get_state({"configurable": {"thread_id": thread_id}})
-    values: dict[str, Any] = dict(snapshot.values) if snapshot and snapshot.values else {}
+    values = _get_thread_state(graph, thread_id)
     msgs = values.get("messages", [])
     sources = values.get("gathered_sources", [])
     loop_count = values.get("loop_count", 0)
@@ -49,6 +55,56 @@ def _print_checkpoint_summary(graph: Any, thread_id: str) -> dict[str, Any]:
         f"recovered_error={'yes' if last_error else 'none'}"
     )
     return values
+
+
+def _print_help() -> None:
+    """Display interactive CLI usage and available slash commands."""
+    print(
+        "\nType any research question to run the agent, or use a command:\n"
+        "  /help      Show this help message\n"
+        "  /sources   List all sources collected in the current thread\n"
+        "  /history   Show prior user questions and assistant answers\n"
+        "  /state     Show MemorySaver checkpoint counters for this thread\n"
+        "  /new       Start a fresh conversation thread\n"
+        "  /fail-web  Toggle simulated web_search timeouts\n"
+        "  exit       Quit the CLI (also: quit, /exit, /quit)"
+    )
+
+
+def _print_sources(graph: Any, thread_id: str) -> None:
+    """List deduplicated URLs and local document IDs gathered in `thread_id`."""
+    sources = _get_thread_state(graph, thread_id).get("gathered_sources", [])
+    if not sources:
+        print(f"No sources collected in thread '{thread_id}' yet.")
+        return
+    print(f"\nSources in thread '{thread_id}' ({len(sources)}):")
+    for idx, src in enumerate(sources, start=1):
+        print(f"  {idx}. {src}")
+
+
+def _print_history(graph: Any, thread_id: str) -> None:
+    """Print user/assistant dialogue turns saved in `thread_id`."""
+    messages = _get_thread_state(graph, thread_id).get("messages", [])
+    visible = [
+        m
+        for m in messages
+        if isinstance(m, HumanMessage)
+        or (isinstance(m, AIMessage) and not getattr(m, "tool_calls", None))
+    ]
+    if not visible:
+        print(f"No conversation history in thread '{thread_id}' yet.")
+        return
+
+    print(f"\nConversation history for thread '{thread_id}':")
+    turn_no = 0
+    for msg in visible:
+        text = " ".join(_message_text(msg).split())
+        if isinstance(msg, HumanMessage):
+            turn_no += 1
+            print(f"\n  Turn {turn_no} - You:\n    {text}")
+        else:
+            preview = textwrap.shorten(text, width=260, placeholder="...")
+            print(f"  Assistant:\n    {preview}")
 
 
 def run_demo(provider: str | None = None, max_loops: int = MAX_RESEARCH_LOOPS) -> int:
@@ -192,9 +248,9 @@ def run_interactive_cli(
     print(f"Thread ID : {active_thread}")
     print(f"Max Loops : {max_loops}")
     print(
-        "Commands  : '/new' (new thread) | '/state' (checkpoint info) | "
-        "'/fail-web' (simulate web timeout) | 'exit'"
+        "Commands  : /help | /sources | /history | /state | /new | /fail-web | exit"
     )
+    print("Tip       : Type any research question to begin.")
     print(DIVIDER)
 
     while True:
@@ -211,6 +267,15 @@ def run_interactive_cli(
         if cmd in {"exit", "quit", "/exit", "/quit"}:
             print("Exiting.")
             return 0
+        if cmd == "/help":
+            _print_help()
+            continue
+        if cmd == "/sources":
+            _print_sources(graph, active_thread)
+            continue
+        if cmd == "/history":
+            _print_history(graph, active_thread)
+            continue
         if cmd == "/new":
             active_thread = f"session-{uuid.uuid4().hex[:6]}"
             print(f"Switched to new thread: {active_thread}")
@@ -223,6 +288,9 @@ def run_interactive_cli(
             set_simulated_tool_failure("web_search", fail_web_toggle)
             state_str = "ENABLED" if fail_web_toggle else "DISABLED"
             print(f"Simulated `web_search` failure: {state_str}")
+            continue
+        if cmd.startswith("/"):
+            print(f"Unknown command '{user_input}'. Type /help to see available commands.")
             continue
 
         if verbose:

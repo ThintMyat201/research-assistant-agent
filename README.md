@@ -106,7 +106,10 @@ Start an interactive multi-turn session:
 python main.py
 ```
 
-In-session commands:
+In-session commands (type any normal text to ask a research question):
+- `/help`: List available commands.
+- `/sources`: Print all URLs and document IDs collected in the current thread.
+- `/history`: Show prior user questions and summarized assistant replies in the current thread.
 - `/state`: Print `MemorySaver` checkpoint counters (`persisted_messages`, `turn_loops`, `sources_tracked`, `recovered_error`).
 - `/new`: Start a new `thread_id`.
 - `/fail-web`: Toggle simulated `web_search` timeouts to test fallback behavior live.
